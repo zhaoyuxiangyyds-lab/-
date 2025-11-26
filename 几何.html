@@ -1,0 +1,454 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Hand Gesture Particles - Interactive Mode</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #050505; font-family: 'Segoe UI', sans-serif; }
+        #canvas-container { width: 100vw; height: 100vh; position: absolute; top: 0; left: 0; z-index: 1; }
+        
+        #video-input {
+            transform: scaleX(-1);
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            width: 200px;
+            height: 150px;
+            border-radius: 12px;
+            opacity: 0.6;
+            z-index: 10;
+            border: 2px solid rgba(0, 255, 255, 0.3);
+            box-shadow: 0 0 20px rgba(0, 255, 255, 0.1);
+            display: none; 
+            object-fit: cover;
+        }
+
+        #loading {
+            position: absolute;
+            top: 50%; left: 50%;
+            transform: translate(-50%, -50%);
+            color: #0ff;
+            font-size: 18px;
+            z-index: 20;
+            text-align: center;
+            letter-spacing: 2px;
+            text-shadow: 0 0 10px #0ff;
+            transition: opacity 0.5s;
+        }
+
+        .hud-text {
+            position: absolute;
+            bottom: 40px;
+            width: 100%;
+            text-align: center;
+            color: rgba(255, 255, 255, 0.6);
+            z-index: 5;
+            pointer-events: none;
+            font-size: 14px;
+            text-transform: uppercase;
+            letter-spacing: 3px;
+        }
+        
+        #status-bar {
+            position: absolute;
+            top: 20px;
+            right: 20px;
+            color: white;
+            z-index: 15;
+            text-align: right;
+            font-size: 12px;
+            line-height: 1.5;
+            opacity: 0.7;
+        }
+
+        /* 状态指示灯 */
+        .mode-indicator {
+            display: inline-block;
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            margin-right: 5px;
+        }
+    </style>
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/",
+                "@mediapipe/tasks-vision": "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3"
+            }
+        }
+    </script>
+</head>
+<body>
+
+    <div id="loading">SYSTEM INITIALIZING...<br><span style="font-size:12px; opacity:0.7">Allow Camera Access</span></div>
+    
+    <video id="video-input" autoplay playsinline></video>
+    <div id="canvas-container"></div>
+    
+    <div id="status-bar">
+        State: <span id="mode-text">SEARCHING</span><br>
+        Openness: <span id="open-stat">0%</span>
+    </div>
+
+    <div class="hud-text">
+        FIST: ROTATE OBJECT &bull; OPEN: MOVE UNIVERSE
+    </div>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        import { GUI } from 'three/addons/libs/lil-gui.module.min.js';
+        import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
+
+        // --- Configuration ---
+        const CONFIG = {
+            particleCount: 15000,    
+            baseColor: '#00ffff',    
+            activeColor: '#ff0055',  
+            dispersion: 8.0,         // 散开幅度加大，效果更明显
+            lerpSpeed: 0.1,          // 粒子本身变形的速度
+            gestureSmoothing: 0.1,   // 手势数据的平滑度
+            shape: 'Sphere'
+        };
+
+        // --- Global Variables ---
+        let scene, camera, renderer, particles;
+        let handLandmarker = undefined;
+        let webcam = null;
+        let lastVideoTime = -1;
+
+        // 交互状态
+        let handState = {
+            isOpen: 1,        // 0.0 (Fist) -> 1.0 (Open) 连续值
+            x: 0,             // -1 to 1
+            y: 0,             // -1 to 1
+            detected: false
+        };
+
+        // 物理状态 (用于平滑动画)
+        let physics = {
+            targetRotationX: 0,
+            targetRotationY: 0,
+            targetPosX: 0,
+            targetPosY: 0,
+            curRotationX: 0,
+            curRotationY: 0,
+            curPosX: 0,
+            curPosY: 0
+        };
+
+        // 粒子缓存
+        let targetPositions = new Float32Array(CONFIG.particleCount * 3);
+        let noiseOffsets = new Float32Array(CONFIG.particleCount * 3);
+
+        // --- 1. Init Scene ---
+        function initScene() {
+            scene = new THREE.Scene();
+            scene.fog = new THREE.FogExp2(0x000000, 0.02);
+
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.z = 14;
+
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            document.getElementById('canvas-container').appendChild(renderer.domElement);
+            
+            window.addEventListener('resize', () => {
+                camera.aspect = window.innerWidth / window.innerHeight;
+                camera.updateProjectionMatrix();
+                renderer.setSize(window.innerWidth, window.innerHeight);
+            });
+        }
+
+        // --- 2. Init Particles ---
+        function initParticles() {
+            const geometry = new THREE.BufferGeometry();
+            const positions = new Float32Array(CONFIG.particleCount * 3);
+            const colors = new Float32Array(CONFIG.particleCount * 3);
+            
+            const colorObj = new THREE.Color(CONFIG.baseColor);
+
+            for (let i = 0; i < CONFIG.particleCount; i++) {
+                positions[i * 3] = 0;
+                positions[i * 3 + 1] = 0;
+                positions[i * 3 + 2] = 0;
+
+                colors[i * 3] = colorObj.r;
+                colors[i * 3 + 1] = colorObj.g;
+                colors[i * 3 + 2] = colorObj.b;
+
+                // 噪点：让散开后的星星分布更自然
+                noiseOffsets[i * 3] = (Math.random() - 0.5) * 2;
+                noiseOffsets[i * 3 + 1] = (Math.random() - 0.5) * 2;
+                noiseOffsets[i * 3 + 2] = (Math.random() - 0.5) * 2;
+            }
+
+            geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+
+            const material = new THREE.PointsMaterial({
+                size: 0.12,
+                vertexColors: true,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false,
+                transparent: true,
+                opacity: 0.8
+            });
+
+            particles = new THREE.Points(geometry, material);
+            scene.add(particles);
+
+            generateTargetShape('Sphere');
+        }
+
+        // --- 3. Shape Generation ---
+        function generateTargetShape(type) {
+            for (let i = 0; i < CONFIG.particleCount; i++) {
+                let x, y, z;
+                if (type === 'Sphere') {
+                    const theta = Math.random() * Math.PI * 2;
+                    const phi = Math.acos((Math.random() * 2) - 1);
+                    const r = 4.0;
+                    x = r * Math.sin(phi) * Math.cos(theta);
+                    y = r * Math.sin(phi) * Math.sin(theta);
+                    z = r * Math.cos(phi);
+                } 
+                else if (type === 'Cube') {
+                    const size = 6;
+                    x = (Math.random() - 0.5) * size;
+                    y = (Math.random() - 0.5) * size;
+                    z = (Math.random() - 0.5) * size;
+                }
+                else if (type === 'Galaxy') {
+                    const angle = Math.random() * Math.PI * 2;
+                    const radius = 2 + Math.random() * 6;
+                    // 螺旋参数
+                    const spiral = 1.5; 
+                    x = Math.cos(angle * spiral) * radius;
+                    y = (Math.random() - 0.5) * 1.5;
+                    z = Math.sin(angle * spiral) * radius;
+                }
+
+                targetPositions[i * 3] = x;
+                targetPositions[i * 3 + 1] = y;
+                targetPositions[i * 3 + 2] = z;
+            }
+        }
+
+        // --- 4. AI & Tracking Logic ---
+        async function setupMediaPipe() {
+            const vision = await FilesetResolver.forVisionTasks(
+                "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm"
+            );
+            handLandmarker = await HandLandmarker.createFromOptions(vision, {
+                baseOptions: {
+                    modelAssetPath: `https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task`,
+                    delegate: "GPU"
+                },
+                runningMode: "VIDEO",
+                numHands: 1
+            });
+            startWebcam();
+        }
+
+        function startWebcam() {
+            webcam = document.getElementById("video-input");
+            navigator.mediaDevices.getUserMedia({ video: true }).then((stream) => {
+                webcam.srcObject = stream;
+                webcam.addEventListener("loadeddata", () => {
+                    document.getElementById('loading').style.opacity = 0;
+                    predictWebcam();
+                });
+            });
+        }
+
+        async function predictWebcam() {
+            if (webcam.currentTime !== lastVideoTime) {
+                lastVideoTime = webcam.currentTime;
+                let startTimeMs = performance.now();
+                if (handLandmarker) {
+                    const results = handLandmarker.detectForVideo(webcam, startTimeMs);
+                    
+                    if (results.landmarks && results.landmarks.length > 0) {
+                        handState.detected = true;
+                        const lm = results.landmarks[0];
+
+                        // 1. 位置计算 (中心点)
+                        const palmX = (lm[0].x + lm[9].x) / 2;
+                        const palmY = (lm[0].y + lm[9].y) / 2;
+                        const targetX = (1 - palmX) * 2 - 1; 
+                        const targetY = -(palmY * 2 - 1); 
+
+                        // 平滑更新手的位置
+                        handState.x += (targetX - handState.x) * CONFIG.gestureSmoothing;
+                        handState.y += (targetY - handState.y) * CONFIG.gestureSmoothing;
+
+                        // 2. 连续开合度计算 (Continuous Openness)
+                        // 计算拇指指尖(4)和食指指尖(8)的距离
+                        const thumbTip = lm[4];
+                        const indexTip = lm[8];
+                        const distance = Math.sqrt(Math.pow(thumbTip.x - indexTip.x, 2) + Math.pow(thumbTip.y - indexTip.y, 2));
+                        
+                        // 映射距离到 0~1 的范围
+                        // 0.03 左右是紧握，0.15 左右是完全张开
+                        let normalizedOpen = (distance - 0.03) / (0.15 - 0.03);
+                        normalizedOpen = Math.max(0, Math.min(1, normalizedOpen)); // Clamp to 0-1
+
+                        // 平滑过渡
+                        handState.isOpen += (normalizedOpen - handState.isOpen) * 0.1;
+
+                        // UI 更新
+                        const isFist = handState.isOpen < 0.3;
+                        const stateText = isFist ? "ROTATION MODE" : "MOVE MODE";
+                        const stateColor = isFist ? "#ff0055" : "#00ffff";
+                        
+                        document.getElementById('mode-text').innerText = stateText;
+                        document.getElementById('mode-text').style.color = stateColor;
+                        document.getElementById('open-stat').innerText = Math.round(handState.isOpen * 100) + "%";
+
+                    } else {
+                        handState.detected = false;
+                        // 没检测到手时，缓慢复位
+                        handState.x *= 0.95;
+                        handState.y *= 0.95;
+                        handState.isOpen += (1 - handState.isOpen) * 0.05;
+                        document.getElementById('mode-text').innerText = "SEARCHING...";
+                        document.getElementById('mode-text').style.color = "#888";
+                    }
+                }
+            }
+            window.requestAnimationFrame(predictWebcam);
+        }
+
+        // --- 5. Animation Loop (Core Logic) ---
+        function animate() {
+            requestAnimationFrame(animate);
+
+            if (particles) {
+                // === 逻辑核心：根据手势开合程度混合两种模式 ===
+                
+                // 因子定义
+                const openFactor = handState.isOpen;        // 1 = 全开, 0 = 全闭
+                const closedFactor = 1 - handState.isOpen;  // 1 = 全闭, 0 = 全开
+
+                // --- 模式 1: 握拳 (Closed) -> 旋转物体 ---
+                // 当手握拳时 (closedFactor 高)，手的位置 (x, y) 影响旋转速度/角度
+                // 旋转幅度系数：3.0
+                const targetRotX = (handState.y * 3.0); 
+                const targetRotY = (handState.x * 3.0);
+
+                // --- 模式 2: 张开 (Open) -> 移动星空 ---
+                // 当手张开时 (openFactor 高)，手的位置 (x, y) 影响整体位移
+                // 移动范围系数：12.0
+                const targetMovX = (handState.x * 12.0);
+                const targetMovY = (handState.y * 8.0);
+
+                // --- 状态混合与平滑 (Physics Step) ---
+                
+                // 1. 计算当前的"混合目标"
+                // 如果全握拳：Rotation 生效，Position 归零(物体回中以便观察)
+                // 如果全张开：Rotation 归零(保持水平)，Position 生效(跟随手势)
+                
+                const mixRotX = targetRotX * closedFactor; 
+                const mixRotY = targetRotY * closedFactor;
+                
+                const mixPosX = targetMovX * openFactor;
+                const mixPosY = targetMovY * openFactor;
+
+                // 2. 对 Particles 整体对象进行变换 (比变换每个粒子更高效)
+                // 使用 Lerp 使变换有重量感
+                particles.rotation.x += (mixRotX - particles.rotation.x) * 0.08;
+                particles.rotation.y += (mixRotY - particles.rotation.y) * 0.08;
+                
+                particles.position.x += (mixPosX - particles.position.x) * 0.08;
+                particles.position.y += (mixPosY - particles.position.y) * 0.08;
+
+
+                // --- 粒子微观变形 (Morphing) ---
+                const positions = particles.geometry.attributes.position.array;
+                const colors = particles.geometry.attributes.color.array;
+
+                const c1 = new THREE.Color(CONFIG.baseColor);
+                const c2 = new THREE.Color(CONFIG.activeColor);
+                
+                // 颜色随握拳改变
+                const currentR = THREE.MathUtils.lerp(c1.r, c2.r, closedFactor);
+                const currentG = THREE.MathUtils.lerp(c1.g, c2.g, closedFactor);
+                const currentB = THREE.MathUtils.lerp(c1.b, c2.b, closedFactor);
+
+                for (let i = 0; i < CONFIG.particleCount; i++) {
+                    const ix = i * 3;
+                    const iy = i * 3 + 1;
+                    const iz = i * 3 + 2;
+
+                    // 原始目标形状坐标
+                    const tx = targetPositions[ix];
+                    const ty = targetPositions[iy];
+                    const tz = targetPositions[iz];
+
+                    // 散开坐标 (Exploded)
+                    // 加上 noiseOffsets 保证散开时也是漂亮的星云状，而不是单纯放大
+                    const scatterX = tx * CONFIG.dispersion + noiseOffsets[ix] * 4.0;
+                    const scatterY = ty * CONFIG.dispersion + noiseOffsets[iy] * 4.0;
+                    const scatterZ = tz * CONFIG.dispersion + noiseOffsets[iz] * 4.0;
+
+                    // === 关键逻辑：根据 isOpen 线性插值 ===
+                    // isOpen = 0.5 时，粒子就停在 形状 和 散开 状态的中间
+                    const destX = THREE.MathUtils.lerp(tx, scatterX, openFactor);
+                    const destY = THREE.MathUtils.lerp(ty, scatterY, openFactor);
+                    const destZ = THREE.MathUtils.lerp(tz, scatterZ, openFactor);
+
+                    // 移动单个粒子
+                    positions[ix] += (destX - positions[ix]) * CONFIG.lerpSpeed;
+                    positions[iy] += (destY - positions[iy]) * CONFIG.lerpSpeed;
+                    positions[iz] += (destZ - positions[iz]) * CONFIG.lerpSpeed;
+
+                    // 更新颜色
+                    colors[ix] = currentR;
+                    colors[iy] = currentG;
+                    colors[iz] = currentB;
+                }
+
+                particles.geometry.attributes.position.needsUpdate = true;
+                particles.geometry.attributes.color.needsUpdate = true;
+            }
+
+            renderer.render(scene, camera);
+        }
+
+        // --- UI Setup ---
+        function initUI() {
+            const gui = new GUI({ title: 'Settings' });
+            gui.close(); 
+
+            gui.addColor(CONFIG, 'baseColor').name('Sky Color');
+            gui.addColor(CONFIG, 'activeColor').name('Core Color');
+            
+            gui.add(CONFIG, 'shape', ['Sphere', 'Cube', 'Galaxy']).name('Shape').onChange(val => {
+                generateTargetShape(val);
+            });
+
+            const paramFolder = gui.addFolder('Parameters');
+            paramFolder.add(CONFIG, 'dispersion', 1.0, 15.0).name('Explosion Size');
+            paramFolder.add(CONFIG, 'lerpSpeed', 0.01, 0.3).name('Morph Speed');
+            
+            const camFolder = gui.addFolder('Debug');
+            camFolder.add({ show: false }, 'show').name('Show Camera HUD').onChange(v => {
+                webcam.style.display = v ? 'block' : 'none';
+            });
+        }
+
+        // --- Start ---
+        initScene();
+        initParticles();
+        initUI();
+        setupMediaPipe();
+        animate();
+
+    </script>
+</body>
+</html>
