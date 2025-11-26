@@ -1,0 +1,552 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>空中玩魔方 AR Rubik's Cube</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      overflow: hidden;
+      background: #000;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      color: #fff;
+    }
+
+    #container {
+      position: fixed;
+      inset: 0;
+      overflow: hidden;
+      background: #000;
+    }
+
+    #video {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform: scaleX(-1); /* 像自拍一样镜像 */
+      filter: brightness(0.9) contrast(1.05);
+      z-index: 0;
+    }
+
+    #gameCanvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      z-index: 1;
+      touch-action: none;
+      cursor: grab;
+    }
+
+    #gameCanvas:active {
+      cursor: grabbing;
+    }
+
+    .hud {
+      position: absolute;
+      left: 50%;
+      bottom: 20px;
+      transform: translateX(-50%);
+      padding: 8px 16px;
+      border-radius: 999px;
+      background: rgba(0, 0, 0, 0.55);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      font-size: 13px;
+      white-space: nowrap;
+      z-index: 3;
+    }
+
+    .hud b {
+      color: #ffd43b;
+    }
+
+    .controls {
+      position: absolute;
+      top: 16px;
+      left: 50%;
+      transform: translateX(-50%);
+      display: flex;
+      gap: 8px;
+      padding: 6px 10px;
+      border-radius: 999px;
+      background: rgba(0, 0, 0, 0.55);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      z-index: 3;
+      font-size: 13px;
+      align-items: center;
+    }
+
+    .controls button {
+      border-radius: 999px;
+      border: 1px solid rgba(255, 255, 255, 0.3);
+      padding: 4px 10px;
+      background: rgba(255, 255, 255, 0.06);
+      color: #fff;
+      font-size: 12px;
+      cursor: pointer;
+      outline: none;
+      transition: background 0.15s ease, transform 0.1s ease;
+    }
+
+    .controls button:hover {
+      background: rgba(255, 255, 255, 0.12);
+      transform: translateY(-1px);
+    }
+
+    .controls button:active {
+      transform: translateY(0);
+      background: rgba(255, 255, 255, 0.18);
+    }
+
+    .hint {
+      position: absolute;
+      left: 50%;
+      bottom: 60px;
+      transform: translateX(-50%);
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: rgba(0, 0, 0, 0.5);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      font-size: 12px;
+      z-index: 3;
+      white-space: nowrap;
+      color: #e9ecef;
+    }
+
+    .hint b {
+      color: #ffd43b;
+    }
+  </style>
+</head>
+<body>
+  <div id="container">
+    <video id="video" autoplay playsinline muted></video>
+    <canvas id="gameCanvas"></canvas>
+
+    <div class="controls">
+      <button id="scrambleBtn">随机打乱</button>
+      <button id="resetBtn">复原</button>
+    </div>
+
+    <div id="movesHint" class="hint">
+      键盘：<b>F B L R U D</b>（配合 <b>Shift</b> = 逆时针）
+    </div>
+
+    <div id="hud" class="hud">正在初始化摄像头和魔方…</div>
+  </div>
+
+  <!-- Three.js 3D 引擎 -->
+  <script src="https://cdn.jsdelivr.net/npm/three@0.159.0/build/three.min.js"></script>
+  <!-- MediaPipe 手部识别 -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+
+  <script>
+    (function () {
+      const videoElem = document.getElementById('video');
+      const canvas = document.getElementById('gameCanvas');
+      const scrambleBtn = document.getElementById('scrambleBtn');
+      const resetBtn = document.getElementById('resetBtn');
+      const hud = document.getElementById('hud');
+
+      // ============================
+      // 1. 初始化 Three.js 场景
+      // ============================
+      const renderer = new THREE.WebGLRenderer({
+        canvas: canvas,
+        alpha: true,
+        antialias: true
+      });
+      renderer.setPixelRatio(window.devicePixelRatio || 1);
+
+      const scene = new THREE.Scene();
+      const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 100);
+      camera.position.set(0, 0, 10);
+
+      // 光照
+      const ambient = new THREE.AmbientLight(0xffffff, 0.7);
+      scene.add(ambient);
+      const dirLight = new THREE.DirectionalLight(0xffffff, 0.6);
+      dirLight.position.set(5, 10, 7);
+      scene.add(dirLight);
+
+      // 魔方整体 Group
+      const cubeGroup = new THREE.Group();
+      cubeGroup.position.y = 0.5;   // 稍微抬高一点
+      scene.add(cubeGroup);
+
+      const cubies = [];
+      const spacing = 1.05;         // 小方块之间的间距
+      const cubeSize = 0.96;        // 小方块尺寸
+      const geo = new THREE.BoxGeometry(cubeSize, cubeSize, cubeSize);
+
+      // 六个面的颜色
+      const faceColors = {
+        R: 0xff0000, // 右：红
+        L: 0xff8000, // 左：橙
+        U: 0xffff00, // 上：黄
+        D: 0xffffff, // 下：白
+        F: 0x00ff00, // 前：绿
+        B: 0x0000ff  // 后：蓝
+      };
+
+      function createCubie(ix, iy, iz) {
+        // Three.js BoxGeometry 的材质顺序：右, 左, 上, 下, 前, 后
+        const mats = [];
+        const black = 0x111111;
+
+        mats[0] = new THREE.MeshStandardMaterial({ color: ix === 1 ? faceColors.R : black });
+        mats[1] = new THREE.MeshStandardMaterial({ color: ix === -1 ? faceColors.L : black });
+        mats[2] = new THREE.MeshStandardMaterial({ color: iy === 1 ? faceColors.U : black });
+        mats[3] = new THREE.MeshStandardMaterial({ color: iy === -1 ? faceColors.D : black });
+        mats[4] = new THREE.MeshStandardMaterial({ color: iz === 1 ? faceColors.F : black });
+        mats[5] = new THREE.MeshStandardMaterial({ color: iz === -1 ? faceColors.B : black });
+
+        const mesh = new THREE.Mesh(geo, mats);
+        mesh.position.set(ix * spacing, iy * spacing, iz * spacing);
+        mesh.userData.initial = {
+          x: mesh.position.x,
+          y: mesh.position.y,
+          z: mesh.position.z
+        };
+        cubeGroup.add(mesh);
+        cubies.push(mesh);
+      }
+
+      // 3×3×3 所有小方块
+      for (let x = -1; x <= 1; x++) {
+        for (let y = -1; y <= 1; y++) {
+          for (let z = -1; z <= 1; z++) {
+            createCubie(x, y, z);
+          }
+        }
+      }
+
+      cubeGroup.rotation.x = -0.6;
+      cubeGroup.rotation.y = 0.8;
+
+      // ============================
+      // 2. 魔方层旋转逻辑（队列 + 动画）
+      // ============================
+      let currentRotation = null;
+      const moveQueue = [];
+      const rotationDuration = 220; // 单步旋转时间（毫秒）
+
+      function axisVector(axis) {
+        if (axis === 'x') return new THREE.Vector3(1, 0, 0);
+        if (axis === 'y') return new THREE.Vector3(0, 1, 0);
+        return new THREE.Vector3(0, 0, 1);
+      }
+
+      function queueRotation(axis, index, dir) {
+        // axis: 'x'/'y'/'z'; index: -1,0,1; dir: +1或-1
+        moveQueue.push({ axis, index, dir });
+      }
+
+      function startNextRotation(startTime) {
+        if (currentRotation || moveQueue.length === 0) return;
+        const next = moveQueue.shift();
+
+        const layerCubies = cubies.filter(c => {
+          const coord = Math.round(c.position[next.axis] / spacing);
+          return coord === next.index;
+        });
+
+        currentRotation = {
+          axis: next.axis,
+          index: next.index,
+          dir: next.dir,
+          cubies: layerCubies,
+          startTime: startTime,
+          lastAngle: 0
+        };
+      }
+
+      function updateRotation(time) {
+        if (!currentRotation) return;
+
+        const elapsed = time - currentRotation.startTime;
+        const t = Math.min(elapsed / rotationDuration, 1);
+        const targetAngle = currentRotation.dir * (Math.PI / 2) * t; // 0 ~ 90°
+        const delta = targetAngle - currentRotation.lastAngle;
+        currentRotation.lastAngle = targetAngle;
+
+        const av = axisVector(currentRotation.axis);
+
+        currentRotation.cubies.forEach(c => {
+          c.position.applyAxisAngle(av, delta);
+          c.rotateOnAxis(av, delta);
+        });
+
+        if (t >= 1) {
+          // 旋转完成：把所有小方块的位置“吸附”到网格上
+          cubies.forEach(c => {
+            ['x', 'y', 'z'].forEach(axis => {
+              const coord = Math.round(c.position[axis] / spacing);
+              c.position[axis] = coord * spacing;
+            });
+          });
+
+          currentRotation = null;
+        }
+      }
+
+      function addMove(face, prime) {
+        // face: F/B/L/R/U/D; prime: 是否逆时针
+        const dir = prime ? -1 : 1;
+
+        switch (face) {
+          case 'F':
+            queueRotation('z', 1, dir);
+            break;
+          case 'B':
+            queueRotation('z', -1, -dir); // 背面视角相反
+            break;
+          case 'U':
+            queueRotation('y', 1, dir);
+            break;
+          case 'D':
+            queueRotation('y', -1, -dir);
+            break;
+          case 'R':
+            queueRotation('x', 1, dir);
+            break;
+          case 'L':
+            queueRotation('x', -1, -dir);
+            break;
+        }
+      }
+
+      function scramble() {
+        const faces = ['F', 'B', 'L', 'R', 'U', 'D'];
+        for (let i = 0; i < 25; i++) {
+          const face = faces[Math.floor(Math.random() * faces.length)];
+          const prime = Math.random() < 0.5;
+          addMove(face, prime);
+        }
+      }
+
+      function resetCube() {
+        moveQueue.length = 0;
+        currentRotation = null;
+        cubies.forEach(c => {
+          c.position.set(
+            c.userData.initial.x,
+            c.userData.initial.y,
+            c.userData.initial.z
+          );
+          c.rotation.set(0, 0, 0);
+        });
+      }
+
+      scrambleBtn.addEventListener('click', scramble);
+      resetBtn.addEventListener('click', resetCube);
+
+      // 键盘控制：F B L R U D (+ Shift 逆时针)
+      window.addEventListener('keydown', (e) => {
+        const k = e.key.toUpperCase();
+        const prime = e.shiftKey;
+        if ('FBLRUD'.includes(k)) {
+          addMove(k, prime);
+          e.preventDefault();
+        }
+      });
+
+      // ============================
+      // 3. 视角旋转：鼠标拖动 / 触摸
+      // ============================
+      let dragging = false;
+      let dragStartX = 0;
+      let dragStartY = 0;
+      let startRotX = 0;
+      let startRotY = 0;
+
+      function pointerDown(ev) {
+        dragging = true;
+        dragStartX = ev.clientX;
+        dragStartY = ev.clientY;
+        startRotX = cubeGroup.rotation.x;
+        startRotY = cubeGroup.rotation.y;
+      }
+
+      function pointerMove(ev) {
+        if (!dragging) return;
+        const dx = ev.clientX - dragStartX;
+        const dy = ev.clientY - dragStartY;
+        const speed = 0.005;
+        cubeGroup.rotation.y = startRotY + dx * speed;
+        cubeGroup.rotation.x = startRotX + dy * speed;
+      }
+
+      function pointerUp() {
+        dragging = false;
+      }
+
+      canvas.addEventListener('mousedown', (e) => {
+        if (e.button === 0) pointerDown(e);
+      });
+      window.addEventListener('mousemove', pointerMove);
+      window.addEventListener('mouseup', pointerUp);
+
+      canvas.addEventListener('touchstart', (e) => {
+        if (e.touches.length === 1) {
+          pointerDown(e.touches[0]);
+        }
+      }, { passive: true });
+
+      window.addEventListener('touchmove', (e) => {
+        if (e.touches.length === 1) {
+          pointerMove(e.touches[0]);
+        }
+      }, { passive: true });
+
+      window.addEventListener('touchend', pointerUp);
+      window.addEventListener('touchcancel', pointerUp);
+
+      // ============================
+      // 4. 手势控制：用拇指+食指捏住来转视角
+      // ============================
+      let handPinching = false;
+      let pinchStart = null;
+      let pinchRotX = 0;
+      let pinchRotY = 0;
+
+      function handleHand(pointer) {
+        const wasPinching = handPinching;
+        handPinching = !!(pointer && pointer.isPinching);
+
+        if (handPinching && !wasPinching) {
+          pinchStart = { x: pointer.x, y: pointer.y };
+          pinchRotX = cubeGroup.rotation.x;
+          pinchRotY = cubeGroup.rotation.y;
+          hud.innerHTML = '捏住不放，左右/上下移动手来旋转视角；按 <b>F B L R U D</b>（配合 Shift）来拧各个面';
+        } else if (handPinching && wasPinching && pinchStart) {
+          const dx = pointer.x - pinchStart.x;
+          const dy = pointer.y - pinchStart.y;
+          const speed = 0.004;
+          cubeGroup.rotation.y = pinchRotY + dx * speed;
+          cubeGroup.rotation.x = pinchRotX + dy * speed;
+        } else if (!handPinching && wasPinching) {
+          pinchStart = null;
+        }
+      }
+
+      // ============================
+      // 5. MediaPipe Hands + 摄像头
+      // ============================
+      if (typeof Hands === 'function' && typeof Camera === 'function') {
+        const hands = new Hands({
+          locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+        });
+
+        hands.setOptions({
+          maxNumHands: 1,
+          modelComplexity: 1,
+          minDetectionConfidence: 0.6,
+          minTrackingConfidence: 0.5
+        });
+
+        hands.onResults((results) => {
+          const landmarksArr = results.multiHandLandmarks;
+          let pointer = null;
+
+          if (landmarksArr && landmarksArr.length > 0) {
+            const landmarks = landmarksArr[0];
+            const indexTip = landmarks[8];
+            const thumbTip = landmarks[4];
+
+            const dx = indexTip.x - thumbTip.x;
+            const dy = indexTip.y - thumbTip.y;
+            const dist = Math.hypot(dx, dy);
+            const isPinching = dist < 0.04; // 越近越像“捏”
+
+            const w = renderer.domElement.clientWidth || window.innerWidth;
+            const h = renderer.domElement.clientHeight || window.innerHeight;
+
+            // x 轴镜像，和视频方向匹配
+            const px = w * (1 - indexTip.x);
+            const py = h * indexTip.y;
+
+            pointer = { x: px, y: py, isPinching: isPinching };
+
+            if (!handPinching) {
+              hud.innerHTML = '把手举到摄像头前，用大拇指和食指做“捏”的动作来抓住空中魔方';
+            }
+          } else {
+            if (!handPinching) {
+              hud.textContent = '也可以直接用鼠标拖动魔方旋转视角，键盘 F/B/L/R/U/D 来拧面';
+            }
+          }
+
+          handleHand(pointer);
+        });
+
+        const cameraMP = new Camera(videoElem, {
+          onFrame: async () => {
+            await hands.send({ image: videoElem });
+          },
+          width: 640,
+          height: 480
+        });
+
+        cameraMP.start().then(() => {
+          hud.textContent = '摄像头已开启：捏住空中魔方旋转视角；按 F/B/L/R/U/D + Shift 玩魔方';
+        }).catch((err) => {
+          console.error(err);
+          hud.textContent = '摄像头开启失败：' + err.message;
+        });
+      } else {
+        // 如果 MediaPipe 没加载成功，至少尝试打开摄像头 + 鼠标/键盘玩
+        hud.textContent = '手势识别库加载失败：可以用鼠标拖动 + 键盘 F/B/L/R/U/D 玩魔方';
+        if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+          navigator.mediaDevices.getUserMedia({ video: true, audio: false })
+            .then(stream => {
+              videoElem.srcObject = stream;
+            })
+            .catch(err => {
+              console.error(err);
+              hud.textContent = '摄像头开启失败：' + err.message;
+            });
+        }
+      }
+
+      // ============================
+      // 6. 渲染循环 + 自适应尺寸
+      // ============================
+      function resizeRenderer() {
+        const width = canvas.clientWidth;
+        const height = canvas.clientHeight;
+        if (!width || !height) return;
+
+        if (canvas.width !== width || canvas.height !== height) {
+          renderer.setSize(width, height, false);
+          camera.aspect = width / height;
+          camera.updateProjectionMatrix();
+        }
+      }
+
+      function animate(time) {
+        requestAnimationFrame(animate);
+        resizeRenderer();
+        startNextRotation(time);
+        updateRotation(time);
+        renderer.render(scene, camera);
+      }
+
+      requestAnimationFrame(animate);
+    })();
+  </script>
+</body>
+</html>
